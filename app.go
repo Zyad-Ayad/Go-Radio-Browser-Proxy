@@ -27,18 +27,20 @@ type CachedResponse struct {
 type CacheManager struct {
 	mu        sync.RWMutex
 	responses map[string]CachedResponse
-	hits      map[string][]time.Time // request timestamps per path
+	hits      map[string][]time.Time
 	ttl       time.Duration
 	maxItems  int
-	order     []string // keep insertion order for eviction
+	hitThresh int
+	order     []string
 }
 
-func NewCacheManager(ttl time.Duration, maxItems int) *CacheManager {
+func NewCacheManager(ttl time.Duration, maxItems int, hitThresh int) *CacheManager {
 	return &CacheManager{
 		responses: make(map[string]CachedResponse),
 		hits:      make(map[string][]time.Time),
 		ttl:       ttl,
 		maxItems:  maxItems,
+		hitThresh: hitThresh,
 	}
 }
 
@@ -62,7 +64,7 @@ func (cm *CacheManager) RecordHit(path string) {
 func (cm *CacheManager) ShouldCache(path string) bool {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
-	return len(cm.hits[path]) >= 5
+	return len(cm.hits[path]) >= cm.hitThresh
 }
 
 func (cm *CacheManager) Get(path string) (CachedResponse, bool) {
@@ -79,18 +81,15 @@ func (cm *CacheManager) Get(path string) (CachedResponse, bool) {
 }
 
 func (cm *CacheManager) Set(path string, resp *http.Response) {
-	// Read and store the body
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return
 	}
-	// Restore body so proxy can continue streaming
 	resp.Body = io.NopCloser(strings.NewReader(string(body)))
 
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	// Evict oldest if full
 	if len(cm.responses) >= cm.maxItems {
 		oldest := cm.order[0]
 		cm.order = cm.order[1:]
@@ -213,10 +212,8 @@ func (hm *HostManager) GetRandomHost() string {
 func (hm *HostManager) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
-	// Record hit
 	hm.cache.RecordHit(path)
 
-	// Serve from cache if available
 	if cached, ok := hm.cache.Get(path); ok {
 		log.Printf("[CACHE] Serving cached %s", path)
 		for k, vv := range cached.Header {
@@ -273,7 +270,7 @@ func (hm *HostManager) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 func main() {
 	cfg := config.LoadConfig()
 	manager := NewHostManager(cfg.RequestTimeout, cfg.UserAgent)
-	manager.cache = NewCacheManager(1*time.Hour, 5)
+	manager.cache = NewCacheManager(cfg.CacheTTL, cfg.CacheMaxItems, cfg.CacheHitThreshold)
 
 	manager.UpdateAllHosts()
 	manager.UpdateWorkingHosts()
@@ -290,6 +287,8 @@ func main() {
 	}()
 
 	http.HandleFunc("/", manager.ProxyHandler)
-	log.Printf("[INIT] Proxy server listening on port %s", cfg.Port)
+	log.Printf("[INIT] Proxy server listening on port %s (cache ttl=%s, maxItems=%d, hits=%d)",
+		cfg.Port, cfg.CacheTTL, cfg.CacheMaxItems, cfg.CacheHitThreshold)
+
 	log.Fatal(http.ListenAndServe(":"+cfg.Port, nil))
 }

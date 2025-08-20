@@ -3,6 +3,7 @@ package config
 import (
 	"log"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -14,6 +15,10 @@ type Config struct {
 	WorkingCheckEvery time.Duration
 	RequestTimeout    time.Duration
 	UserAgent         string
+
+	CacheTTL          time.Duration
+	CacheMaxItems     int
+	CacheHitThreshold int
 }
 
 func LoadConfig() *Config {
@@ -25,6 +30,10 @@ func LoadConfig() *Config {
 		WorkingCheckEvery: getDuration("WORKING_CHECK_EVERY", 10*time.Minute),
 		RequestTimeout:    getDuration("REQUEST_TIMEOUT", 5*time.Second),
 		UserAgent:         getEnv("USER_AGENT", "Videolan/4"),
+
+		CacheTTL:          getDuration("CACHE_TTL", 1*time.Hour),
+		CacheMaxItems:     getInt("CACHE_MAX_ITEMS", 5),
+		CacheHitThreshold: getInt("CACHE_HIT_THRESHOLD", 5),
 	}
 }
 
@@ -43,6 +52,18 @@ func getDuration(key string, fallback time.Duration) time.Duration {
 			return fallback
 		}
 		return dur
+	}
+	return fallback
+}
+
+func getInt(key string, fallback int) int {
+	if val := os.Getenv(key); val != "" {
+		i, err := strconv.Atoi(val)
+		if err != nil {
+			log.Printf("[WARN] Invalid int for %s: %v. Using default: %d", key, err, fallback)
+			return fallback
+		}
+		return i
 	}
 	return fallback
 }
