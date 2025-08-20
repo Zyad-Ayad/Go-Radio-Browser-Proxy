@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net"
@@ -16,12 +17,102 @@ import (
 	"radio-browser-proxy-server/config"
 )
 
+type CachedResponse struct {
+	StatusCode int
+	Header     http.Header
+	Body       []byte
+	Timestamp  time.Time
+}
+
+type CacheManager struct {
+	mu        sync.RWMutex
+	responses map[string]CachedResponse
+	hits      map[string][]time.Time // request timestamps per path
+	ttl       time.Duration
+	maxItems  int
+	order     []string // keep insertion order for eviction
+}
+
+func NewCacheManager(ttl time.Duration, maxItems int) *CacheManager {
+	return &CacheManager{
+		responses: make(map[string]CachedResponse),
+		hits:      make(map[string][]time.Time),
+		ttl:       ttl,
+		maxItems:  maxItems,
+	}
+}
+
+func (cm *CacheManager) RecordHit(path string) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	now := time.Now()
+	cm.hits[path] = append(cm.hits[path], now)
+
+	// cleanup old hits (> ttl)
+	cutoff := now.Add(-cm.ttl)
+	var filtered []time.Time
+	for _, t := range cm.hits[path] {
+		if t.After(cutoff) {
+			filtered = append(filtered, t)
+		}
+	}
+	cm.hits[path] = filtered
+}
+
+func (cm *CacheManager) ShouldCache(path string) bool {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return len(cm.hits[path]) >= 5
+}
+
+func (cm *CacheManager) Get(path string) (CachedResponse, bool) {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	resp, ok := cm.responses[path]
+	if !ok {
+		return CachedResponse{}, false
+	}
+	if time.Since(resp.Timestamp) > cm.ttl {
+		return CachedResponse{}, false
+	}
+	return resp, true
+}
+
+func (cm *CacheManager) Set(path string, resp *http.Response) {
+	// Read and store the body
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return
+	}
+	// Restore body so proxy can continue streaming
+	resp.Body = io.NopCloser(strings.NewReader(string(body)))
+
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	// Evict oldest if full
+	if len(cm.responses) >= cm.maxItems {
+		oldest := cm.order[0]
+		cm.order = cm.order[1:]
+		delete(cm.responses, oldest)
+	}
+
+	cm.responses[path] = CachedResponse{
+		StatusCode: resp.StatusCode,
+		Header:     resp.Header.Clone(),
+		Body:       body,
+		Timestamp:  time.Now(),
+	}
+	cm.order = append(cm.order, path)
+}
+
 type HostManager struct {
 	allHosts     []string
 	workingHosts []string
 	mu           sync.RWMutex
 	client       *http.Client
 	userAgent    string
+	cache        *CacheManager
 }
 
 func NewHostManager(timeout time.Duration, userAgent string) *HostManager {
@@ -120,6 +211,24 @@ func (hm *HostManager) GetRandomHost() string {
 }
 
 func (hm *HostManager) ProxyHandler(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+
+	// Record hit
+	hm.cache.RecordHit(path)
+
+	// Serve from cache if available
+	if cached, ok := hm.cache.Get(path); ok {
+		log.Printf("[CACHE] Serving cached %s", path)
+		for k, vv := range cached.Header {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(cached.StatusCode)
+		w.Write(cached.Body)
+		return
+	}
+
 	target := hm.GetRandomHost()
 	if target == "" {
 		http.Error(w, "No available backends", http.StatusServiceUnavailable)
@@ -146,6 +255,9 @@ func (hm *HostManager) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		if hm.cache.ShouldCache(path) {
+			hm.cache.Set(path, resp)
+		}
 		log.Printf("[PROXY] %s → %d in %s", target, resp.StatusCode, time.Since(start))
 		return nil
 	}
@@ -159,10 +271,9 @@ func (hm *HostManager) ProxyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	rand.Seed(time.Now().UnixNano())
-
 	cfg := config.LoadConfig()
 	manager := NewHostManager(cfg.RequestTimeout, cfg.UserAgent)
+	manager.cache = NewCacheManager(1*time.Hour, 5)
 
 	manager.UpdateAllHosts()
 	manager.UpdateWorkingHosts()
